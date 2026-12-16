@@ -1,5 +1,6 @@
 //! Мозг приложения: включение, автоподбор стратегии, сторож.
 
+mod network;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,7 @@ pub struct Progress {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
     pub mode: Mode,
+    pub network: network::NetworkInfo,
     pub strategy: Option<StrategyRef>,
     pub services: Vec<ServiceStatus>,
     pub message: Option<String>,
@@ -57,6 +59,7 @@ pub struct Status {
     pub conflicts: Vec<Conflict>,
     /// ИИ-сервисы: None — функция выключена, Some(ok) — результат проверки.
     pub ai: Option<AiState>,
+    pub ai_history: Vec<crate::aidns::Sample>,
     /// Доступна новая версия Prosvet.
     pub app_update: Option<AppUpdate>,
     /// Приложение только что обновилось до этой версии (показать «что нового»).
@@ -85,6 +88,9 @@ pub struct Controller {
     pub paths: Paths,
     pub log: Log,
     settings: Mutex<Settings>,
+    network: Mutex<network::Book>,
+    configuration: tokio::sync::Mutex<()>,
+    exiting: AtomicBool,
     state: Mutex<State>,
     engine: Mutex<Engine>,
     status: Mutex<Status>,
@@ -98,6 +104,7 @@ pub struct Controller {
     pause_gen: AtomicU32,
     watchdog_fails: AtomicU32,
     ai: AiDns,
+    ai_lock: tokio::sync::Mutex<()>,
 }
 
 fn now() -> u64 {
@@ -133,13 +140,18 @@ impl Controller {
         if let Some(v) = &updated_to {
             log.push(format!("Prosvet обновлён до {v}"));
         }
-        Arc::new(Self {
+        let network = network::Book::load(&paths, &mut settings);
+        let info = network.info(0);
+        let controller = Arc::new(Self {
+            network: Mutex::new(network),
+            configuration: tokio::sync::Mutex::new(()),
+            exiting: AtomicBool::new(false),
             app,
             log,
             settings: Mutex::new(settings),
             state: Mutex::new(state),
             engine: Mutex::new(Engine::new()),
-            status: Mutex::new(Status { updated_to, ..Status::default() }),
+            status: Mutex::new(Status { network: info, updated_to, ..Status::default() }),
             op: tokio::sync::Mutex::new(()),
             cancel: AtomicBool::new(false),
             disabled: AtomicBool::new(false),
@@ -147,8 +159,13 @@ impl Controller {
             pause_gen: AtomicU32::new(0),
             watchdog_fails: AtomicU32::new(0),
             ai: AiDns::new(),
+            ai_lock: tokio::sync::Mutex::new(()),
             paths,
-        })
+        });
+        if controller.status().network.count > 0 {
+            if let Err(e) = controller.write_ipset(controller.settings().ipset) { controller.log.push(format!("Профиль IP: {e}")); }
+        }
+        controller
     }
 
     // ------------------------------------------------------------ состояние
@@ -172,7 +189,13 @@ impl Controller {
     }
 
     fn save_settings(&self) {
-        settings::save(&self.paths.settings, &*self.settings.lock().unwrap());
+        let settings = self.settings.lock().unwrap();
+        let mut book = self.network.lock().unwrap();
+        if let Err(e) = book.persist_active(&settings, &self.paths) {
+            self.log.push(format!("Не удалось сохранить профиль: {e}"));
+        }
+        let global = book.global(&settings);
+        settings::save(&self.paths.settings, &global);
     }
 
     fn remember(&self, id: &str, r: &Report) {
@@ -243,7 +266,9 @@ impl Controller {
             bail!("уже работает другой обход: {names}");
         }
         let args = s.expand(&self.paths, self.settings().game_filter);
-        self.engine.lock().unwrap().start(&s.id, &self.exe(s.engine), &args, &self.log)?;
+        let mut engine = self.engine.lock().unwrap();
+        if self.disabled.load(Ordering::SeqCst) { bail!("Обход выключен"); }
+        engine.start(&s.id, &self.exe(s.engine), &args, &self.log)?;
         Ok(())
     }
 
@@ -560,10 +585,12 @@ impl Controller {
 
     /// Включает/выключает умный DNS согласно настройкам и проверяет доступ.
     pub async fn apply_ai(self: &Arc<Self>) {
+        let _guard = self.ai_lock.lock().await;
+        if self.exiting.load(Ordering::SeqCst) { return; }
         let set = self.settings();
         if !set.ai_unlock {
             self.ai.stop();
-            self.update(|st| st.ai = None);
+            self.update(|st| { st.ai = None; st.ai_history.clear(); });
             return;
         }
         self.update(|st| st.ai = Some(AiState { state: "checking".into(), detail: None }));
@@ -572,20 +599,44 @@ impl Controller {
             self.update(|st| st.ai = Some(AiState { state: "error".into(), detail: Some(e.to_string()) }));
             return;
         }
-        self.check_ai().await;
+        self.measure_ai().await;
     }
 
-    async fn check_ai(&self) {
-        if !self.settings().ai_unlock {
-            return;
-        }
-        let ok = crate::aidns::probe().await;
-        self.log.push(if ok { "✓ ИИ-сервисы доступны" } else { "✗ ИИ-сервисы: геоблок не снят" });
-        self.update(|st| st.ai = Some(AiState { state: if ok { "ok" } else { "blocked" }.into(), detail: None }));
+    pub async fn check_ai(&self) {
+        let Ok(_guard) = self.ai_lock.try_lock() else { return };
+        if !self.settings().ai_unlock || !self.ai.running() { return; }
+        self.update(|st| st.ai = Some(AiState { state: "checking".into(), detail: None }));
+        self.measure_ai().await;
+    }
+
+    async fn measure_ai(&self) {
+        let settings = self.settings();
+        let result = self.ai.diagnose(settings.ai_provider == "auto", now()).await;
+        let latest = self.settings();
+        if !latest.ai_unlock || latest.ai_provider != settings.ai_provider || latest.network_revision != settings.network_revision { return; }
+        let (state, detail) = match &result {
+            Ok(sample) => {
+                let score = sample.score();
+                let total = sample.checks.len();
+                let state = if score == total { "ok" } else if score == 0 { "unknown" } else { "partial" };
+                (state, format!("{} · HTTP 2xx у {score} из {total}", sample.provider))
+            }
+            Err(err) => ("error", err.to_string()),
+        };
+        self.log.push(format!("ИИ: {detail}"));
+        self.update(|st| {
+            st.ai = Some(AiState { state: state.into(), detail: Some(detail) });
+            if let Ok(sample) = result {
+                st.ai_history.push(sample);
+                if st.ai_history.len() > 24 { st.ai_history.remove(0); }
+            }
+        });
     }
 
     pub async fn apply_settings(self: &Arc<Self>, mut new: Settings) -> Result<()> {
+        let config = self.configuration.lock().await;
         let old = self.settings();
+        if new.network_revision != old.network_revision { bail!("Профиль сети изменился. Повторите действие."); }
         // Стратегией и версией управляет только бэкенд.
         new.strategy = old.strategy.clone();
         new.last_version = old.last_version.clone();
@@ -602,6 +653,7 @@ impl Controller {
         }
         *self.settings.lock().unwrap() = new;
         self.save_settings();
+        drop(config);
         if ai_changed {
             self.apply_ai().await;
         }
@@ -702,7 +754,7 @@ impl Controller {
             loop {
                 let interval = me.settings().watchdog_interval.max(60);
                 tokio::time::sleep(Duration::from_secs(interval)).await;
-                if !me.settings().watchdog {
+                if !me.settings().watchdog || me.network_disconnected() {
                     continue;
                 }
                 if me.status().mode != Mode::On {
@@ -716,7 +768,12 @@ impl Controller {
 
     async fn watchdog_tick(self: &Arc<Self>) {
         self.check_ai().await;
-        let Ok(guard) = self.op.try_lock() else { return };
+        self.check_engine_health().await;
+    }
+
+    async fn check_engine_health(self: &Arc<Self>) {
+        let Ok(_guard) = self.op.try_lock() else { return };
+        if self.disabled.load(Ordering::SeqCst) || self.status().mode != Mode::On { return; }
         let id = self.engine.lock().unwrap().current.clone();
         let Some(s) = id.and_then(|id| self.find(&id)) else { return };
 
@@ -734,16 +791,16 @@ impl Controller {
         });
         let reference = self.state.lock().unwrap().scores.get(&s.id).cloned();
         let degraded = reference.is_some_and(|p| r.passed + 2 <= p.passed) || r.services_ok() == 0;
-        if !degraded {
+        if !degraded || self.network_disconnected() {
             self.watchdog_fails.store(0, Ordering::SeqCst);
             return;
         }
         let n = self.watchdog_fails.fetch_add(1, Ordering::SeqCst) + 1;
         self.log.push(format!("Сторож: доступ ухудшился ({}/{}), попытка {n}", r.passed, r.total));
         if n >= 2 {
-            drop(guard);
+            if self.disabled.load(Ordering::SeqCst) || self.status().mode != Mode::On { return; }
             self.log.push("Сторож: подбираю новую стратегию");
-            let _ = self.auto_select().await;
+            let _ = self.auto_select_locked().await;
             let st = self.status();
             if let (Mode::On, Some(s)) = (st.mode, st.strategy) {
                 self.notify("Prosvet сменил стратегию", &format!("Провайдер что-то поменял — теперь работает «{}»", s.name));
@@ -902,6 +959,9 @@ impl Controller {
     }
 
     pub fn shutdown(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+        self.disabled.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
         self.stop_engine();
         self.ai.stop();
     }

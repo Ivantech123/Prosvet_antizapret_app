@@ -48,6 +48,11 @@ fn get_settings(c: Ctl) -> Settings {
 }
 
 #[tauri::command]
+async fn network_profile(c: Ctl<'_>, save: bool, revision: u64) -> Res<()> {
+    c.inner().clone().change_network(Some((save, revision))).await.map_err(err)
+}
+
+#[tauri::command]
 async fn set_settings(c: Ctl<'_>, settings: Settings) -> Res<()> {
     c.inner().clone().apply_settings(settings).await.map_err(err)
 }
@@ -80,6 +85,22 @@ async fn auto_select(c: Ctl<'_>) -> Res<()> {
 #[tauri::command]
 async fn select_strategy(c: Ctl<'_>, id: String) -> Res<()> {
     c.inner().clone().select(&id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn compare_ai_dns(c: Ctl<'_>) -> Res<Vec<aidns::Sample>> {
+    if !c.settings().ai_unlock { return Err("Включите ИИ-сервисы".into()); }
+    aidns::compare().await.map_err(err)
+}
+
+#[tauri::command]
+async fn check_ai(c: Ctl<'_>) -> Res<()> {
+    if c.status().ai.as_ref().is_some_and(|a| a.state == "error") {
+        c.inner().clone().apply_ai().await;
+    } else {
+        c.check_ai().await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -409,6 +430,7 @@ pub fn run() {
                 let c3 = c.clone();
                 tauri::async_runtime::spawn(async move { c3.apply_ai().await });
             }
+            c.spawn_network_monitor();
             c.spawn_watchdog();
             c.spawn_scheduler();
             c.spawn_app_update_checker();
@@ -427,6 +449,7 @@ pub fn run() {
             get_status,
             get_settings,
             set_settings,
+            network_profile,
             get_strategies,
             enable,
             disable,
@@ -434,6 +457,8 @@ pub fn run() {
             auto_select,
             select_strategy,
             check_now,
+            check_ai,
+            compare_ai_dns,
             get_logs,
             get_list,
             set_list,

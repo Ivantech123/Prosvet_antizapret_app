@@ -92,8 +92,8 @@ fn is_installer(name: &str) -> bool {
     if cfg!(windows) {
         n.ends_with("-setup.exe") && n.contains("x64")
     } else {
-        let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "amd64" };
-        n.ends_with(".appimage") && n.contains(arch)
+        let arch = if cfg!(target_arch = "aarch64") { ["aarch64", "arm64"] } else { ["amd64", "x86_64"] };
+        n.ends_with(".appimage") && arch.iter().any(|a| n.contains(*a))
     }
 }
 

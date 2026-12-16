@@ -90,7 +90,11 @@ pub fn export(c: &Controller) -> Result<PathBuf> {
         Ok(())
     };
     add("summary.txt", summary.as_bytes())?;
-    add("status.json", serde_json::to_string_pretty(&status)?.as_bytes())?;
+    let mut snapshot = serde_json::to_value(&status)?;
+    if let Some(fields) = snapshot.as_object_mut() {
+        fields.remove("network");
+    }
+    add("status.json", serde_json::to_string_pretty(&snapshot)?.as_bytes())?;
     add("log-session.txt", c.log.snapshot().join("\n").as_bytes())?;
     add("network.txt", ps(NET_SCRIPT).as_bytes())?;
     for (name, src) in [

@@ -157,12 +157,21 @@
     <!-- ───────────── Настройки ───────────── -->
     <section class="page" id="page-settings">
       <div class="page-head"><div><h2>Настройки</h2></div></div>
+      <div class="glass card" id="network-card">
+        <h3>Профиль сети <span class="stat" id="network-count"></span></h3>
+        <div class="field">
+          <span><b id="network-name">Определяем сеть…</b><small id="network-detail"></small></span>
+          <button class="btn" id="network-toggle" disabled>Создать профиль</button>
+        </div>
+        <small id="network-note" aria-live="polite"></small>
+      </div>
 
       <div class="glass card">
         <h3><span class="h3-ic"><svg viewBox="0 0 24 24"><path d="M12 3.5v8" /><path d="M6.6 7.2a7.5 7.5 0 1 0 10.8 0" /></svg></span>Работа</h3>
         <label class="toggle"><span><b>Включать при запуске</b><small>Обход стартует, как только открылось приложение</small></span><input type="checkbox" data-key="enable_on_launch" /><i></i></label>
         <label class="toggle"><span><b>Запускать вместе с Windows</b><small>Тихо, в трее, без запроса прав</small></span><input type="checkbox" data-key="autostart" /><i></i></label>
         <label class="toggle"><span><b>Сторож</b><small>Сам меняет стратегию, если провайдер что-то поменял</small></span><input type="checkbox" data-key="watchdog" /><i></i></label>
+        <label class="toggle"><span><b>Восстановление соединения</b><small>Проверять работающий обход после сна, обрыва связи и смены сети. Пауза сохранится.</small></span><input type="checkbox" data-key="network_recovery" /><i></i></label>
         <label class="toggle"><span><b>Быстрый подбор</b><small>Остановиться на первой стратегии, прошедшей все проверки</small></span><input type="checkbox" data-key="fast_select" /><i></i></label>
         <label class="toggle"><span><b>Уведомления</b><small>Когда окно скрыто: смена стратегии, ошибки, новая версия, конец паузы</small></span><input type="checkbox" data-key="notifications" /><i></i></label>
         <label class="toggle"><span><b>Сворачивать в трей</b><small>Крестик прячет окно, обход продолжает работать</small></span><input type="checkbox" data-key="close_to_tray" /><i></i></label>
@@ -198,9 +207,10 @@
         <h3><span class="h3-ic"><svg viewBox="0 0 24 24"><path d="M12 3l2 5.5L19.5 10.5 14 12.5 12 18l-2-5.5L4.5 10.5 10 8.5z" /><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z" /></svg></span>ИИ-сервисы</h3>
         <label class="toggle"><span><b>Разблокировать Gemini, ChatGPT, Claude</b><small>А также AI Studio, NotebookLM, Grok и Copilot. Эти сервисы сами не пускают пользователей из России — здесь нужен не обход DPI, а зарубежный адрес</small></span><input type="checkbox" data-key="ai_unlock" /><i></i></label>
         <div class="field">
-          <span><b>Умный DNS</b><small>Только эти домены идут через зарубежный прокси. Переписка зашифрована — прокси видит лишь имя сайта</small></span>
+          <span><b>Умный DNS</b><small>В режиме «Авто» выбираем DNS с большим числом успешных ответов. Нажмите на плитку ИИ на главной для диагностики.</small></span>
           <div class="seg" data-key="ai_provider">
             <button data-v="auto">Авто</button><button data-v="comss">Comss</button><button data-v="geohide">GeoHide</button>
+            <button data-v="magicdns">MagicDNS</button><button data-v="webshift">WebShift</button>
           </div>
         </div>
       </div>
@@ -348,6 +358,24 @@
     <div class="onb-dots" id="onb-dots"><i></i><i></i><i></i><i></i></div>
   </div>
 
+  <dialog id="ai-panel" aria-labelledby="ai-title">
+    <div class="ai-heading">
+      <h2 id="ai-title">Диагностика ИИ</h2>
+      <button class="btn" id="ai-close" aria-label="Закрыть диагностику">×</button>
+    </div>
+    <div id="ai-summary" aria-live="polite"></div>
+    <div id="ai-results"></div>
+    <div id="ai-history"></div>
+    <div id="ai-matrix"></div>
+    <div id="ai-feedback" role="status"></div>
+    <p class="ai-note">Проверяем главные страницы через выбранный DNS без входа в аккаунт. Ответ сайта не гарантирует доступ к чату. Нажмите на название сайта, чтобы открыть его в браузере. «Сравнить DNS» отправит тестовые запросы Comss, GeoHide, MagicDNS и WebShift.</p>
+    <div class="ai-heading ai-actions">
+      <button class="btn" id="ai-settings">Настройки</button>
+      <button class="btn" id="ai-copy">Копировать отчёт</button>
+      <button class="btn" id="ai-compare">Сравнить DNS</button>
+      <button class="btn primary" id="ai-retry">Проверить снова</button>
+    </div>
+  </dialog>
   <div class="toast" id="toast"></div>
   <script src="scene.js"></script>
   <script src="app.js"></script>

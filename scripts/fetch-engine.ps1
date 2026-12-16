@@ -26,11 +26,13 @@ $z1 = Join-Path $Out "z1"; $z2 = Join-Path $Out "z2"; $lists = Join-Path $Out "l
 New-Item -ItemType Directory -Force $z1, (Join-Path $z1 "strategies"), $z2, $lists | Out-Null
 
 # --- Flowseal ---
-$fs = Get-LatestRelease "Flowseal/zapret-discord-youtube"
+# Flowseal 2.x содержит winws2, здесь нужен winws первой версии.
+$fs = Invoke-RestMethod "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/1.10.4"
 $fsAsset = $fs.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
 Write-Host "Flowseal $($fs.tag_name)"
 Invoke-WebRequest $fsAsset.browser_download_url -OutFile "$tmp\fs.zip"
-Expand-Archive "$tmp\fs.zip" "$tmp\fs" -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::ExtractToDirectory("$tmp\fs.zip", "$tmp\fs")
 $fsRoot = Get-ChildItem "$tmp\fs" -Recurse -Filter "service.bat" | Select-Object -First 1 | ForEach-Object { $_.DirectoryName }
 Copy-Item "$fsRoot\bin\*" $z1 -Recurse
 Get-ChildItem $fsRoot -Filter "general*.bat" | Copy-Item -Destination (Join-Path $z1 "strategies")
@@ -42,7 +44,7 @@ $z2r = Get-LatestRelease "bol-van/zapret2"
 $z2Asset = $z2r.assets | Where-Object { $_.name -like "zapret2-v*.zip" } | Select-Object -First 1
 Write-Host "zapret2 $($z2r.tag_name)"
 Invoke-WebRequest $z2Asset.browser_download_url -OutFile "$tmp\z2.zip"
-Expand-Archive "$tmp\z2.zip" "$tmp\z2" -Force
+[IO.Compression.ZipFile]::ExtractToDirectory("$tmp\z2.zip", "$tmp\z2")
 $z2Root = Get-ChildItem "$tmp\z2" -Directory | Select-Object -First 1 | ForEach-Object { $_.FullName }
 Copy-Item "$z2Root\binaries\windows-x86_64\*" $z2
 New-Item -ItemType Directory -Force "$z2\lua", "$z2\filter", "$z2\fake" | Out-Null

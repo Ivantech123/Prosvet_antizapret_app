@@ -29,7 +29,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/z1/strategies" "$OUT/z2/lua" "$OUT/z2/fake" "$OUT/lists"
 
 # --- Flowseal: стратегии, списки, фейки ---
-FS="$(latest Flowseal/zapret-discord-youtube)"
+FS="$(curl -fsSL https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/1.10.4)"
 FS_TAG="$(field "d['tag_name']" <<<"$FS")"
 FS_URL="$(field "[a['browser_download_url'] for a in d['assets'] if a['name'].endswith('.zip')][0]" <<<"$FS")"
 echo "Flowseal $FS_TAG"

@@ -48,7 +48,9 @@ fn client() -> reqwest::Client {
 }
 
 async fn latest(c: &reqwest::Client, repo: &str) -> Result<Release> {
-    c.get(format!("https://api.github.com/repos/{repo}/releases/latest"))
+    // В Flowseal 2.x нет winws первого поколения.
+    let release = if repo == "Flowseal/zapret-discord-youtube" { "tags/1.10.4" } else { "latest" };
+    c.get(format!("https://api.github.com/repos/{repo}/releases/{release}"))
         .send()
         .await?
         .error_for_status()?

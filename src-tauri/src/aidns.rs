@@ -27,7 +27,13 @@ const NRPT_COMMENT: &str = "Prosvet AI";
 /// Умные DNS с прозрачными SNI-прокси. Xbox DNS намеренно нет — его заблокировали.
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("comss", "Comss", "https://dns.comss.one/dns-query"),
-    ("geohide", "GeoHide", "https://dns.geohide.ru/dns-query"),
+    ("geohide", "GeoHide", "https://geohide.ru/dns-query"),
+];
+
+// Дополнительные провайдеры участвуют только в явном сравнении или ручном выборе.
+const OPTIONAL: &[(&str, &str, &str)] = &[
+    ("magicdns", "MagicDNS", "https://dns.magicdns.ru/dns-query"),
+    ("webshift", "WebShift", "https://dns.webshiftvpn.ru/dns-query"),
 ];
 
 /// Домены ИИ-сервисов. Ведущая точка — вместе со всеми поддоменами.
@@ -71,10 +77,16 @@ struct Cached {
     until: Instant,
 }
 
+#[derive(Default)]
+struct Resolver {
+    urls: Vec<String>,
+    cache: Mutex<HashMap<(String, u16), Cached>>,
+}
+
 pub struct AiDns {
     task: Mutex<Option<JoinHandle<()>>>,
     /// Порядок опроса провайдеров (DoH URL). Первый — предпочтительный.
-    order: Arc<Mutex<Vec<String>>>,
+    order: Arc<Mutex<Arc<Resolver>>>,
 }
 
 impl AiDns {
@@ -108,18 +120,21 @@ impl AiDns {
                 bail!("DNS-запросы перехватывает VPN-клиент (TUN-режим). С включённым VPN разблокировка не нужна — выключите её или VPN");
             }
         }
-        apply_nrpt()?;
-        log.push(format!("ИИ-сервисы: умный DNS включён ({})", self.order.lock().unwrap().first().map(|u| provider_name(u)).unwrap_or("?")));
+        if let Err(e) = apply_nrpt() { self.stop(); return Err(e); }
+        log.push(format!("ИИ-сервисы: умный DNS включён ({})", self.order.lock().unwrap().urls.first().map(|u| provider_name(u)).unwrap_or("?")));
         Ok(())
     }
 
     pub fn set_provider(&self, provider: &str) {
         let mut v: Vec<String> = PROVIDERS.iter().map(|p| p.2.to_string()).collect();
-        if let Some(i) = PROVIDERS.iter().position(|p| p.0 == provider) {
+        if let Some(p) = OPTIONAL.iter().find(|p| p.0 == provider) {
+            v.insert(0, p.2.to_string());
+        } else if let Some(i) = PROVIDERS.iter().position(|p| p.0 == provider) {
             let first = v.remove(i);
             v.insert(0, first);
         }
-        *self.order.lock().unwrap() = v;
+        // Старые запросы могут завершиться позже, но заполнят только прежний кэш.
+        *self.order.lock().unwrap() = Arc::new(Resolver { urls: v, cache: Mutex::default() });
     }
 
     pub fn stop(&self) {
@@ -131,7 +146,7 @@ impl AiDns {
 }
 
 fn provider_name(url: &str) -> &'static str {
-    PROVIDERS.iter().find(|p| p.2 == url).map(|p| p.1).unwrap_or("?")
+    PROVIDERS.iter().chain(OPTIONAL).find(|p| p.2 == url).map(|p| p.1).unwrap_or("?")
 }
 
 // ---------------------------------------------------------------- NRPT
@@ -168,7 +183,7 @@ fn namespaces() -> Vec<String> {
 fn apply_nrpt() -> Result<()> {
     let list = namespaces().iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(",");
     ps(&format!(
-        "Get-DnsClientNrptRule | Where-Object Comment -eq '{NRPT_COMMENT}' | Remove-DnsClientNrptRule -Force; \
+        "$ErrorActionPreference = 'Stop'; Get-DnsClientNrptRule | Where-Object Comment -eq '{NRPT_COMMENT}' | Remove-DnsClientNrptRule -Force; \
          Add-DnsClientNrptRule -Namespace @({list}) -NameServers '{LISTEN}' -Comment '{NRPT_COMMENT}' | Out-Null; \
          Clear-DnsClientCache"
     ))
@@ -187,15 +202,18 @@ pub fn remove_nrpt() {
 
 // ---------------------------------------------------------------- DNS-сервер
 
-async fn serve(sock: UdpSocket, order: Arc<Mutex<Vec<String>>>, log: Log) {
-    let sock = Arc::new(sock);
+fn doh_client() -> reqwest::Result<reqwest::Client> {
     // PROSVET_DOH_PROXY — пустить DoH через HTTP-прокси (диагностика, корпоративные сети)
     let mut b = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3));
     if let Some(p) = std::env::var("PROSVET_DOH_PROXY").ok().and_then(|u| reqwest::Proxy::all(u).ok()) {
         b = b.proxy(p);
     }
-    let client = b.build().expect("http client");
-    let cache: Arc<Mutex<HashMap<(String, u16), Cached>>> = Arc::default();
+    b.build()
+}
+
+async fn serve(sock: UdpSocket, order: Arc<Mutex<Arc<Resolver>>>, log: Log) {
+    let sock = Arc::new(sock);
+    let client = doh_client().expect("http client");
     let warned = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(600)));
     let mut buf = vec![0u8; 1500];
     loop {
@@ -205,9 +223,9 @@ async fn serve(sock: UdpSocket, order: Arc<Mutex<Vec<String>>>, log: Log) {
             continue;
         };
         let query = buf[..n].to_vec();
-        let (sock, client, order, cache, log, warned) = (sock.clone(), client.clone(), order.clone(), cache.clone(), log.clone(), warned.clone());
+        let (sock, client, resolver, log, warned) = (sock.clone(), client.clone(), order.lock().unwrap().clone(), log.clone(), warned.clone());
         tokio::spawn(async move {
-            let reply = answer(&query, &client, &order, &cache).await;
+            let reply = answer(&query, &client, &resolver).await;
             match reply {
                 Ok(r) => {
                     let _ = sock.send_to(&r, peer).await;
@@ -236,8 +254,7 @@ async fn serve(sock: UdpSocket, order: Arc<Mutex<Vec<String>>>, log: Log) {
 async fn answer(
     query: &[u8],
     client: &reqwest::Client,
-    order: &Mutex<Vec<String>>,
-    cache: &Mutex<HashMap<(String, u16), Cached>>,
+    resolver: &Resolver,
 ) -> Result<Vec<u8>, String> {
     let (name, qtype) = parse_question(query).ok_or("кривой запрос")?;
     // Только A: AAAA/HTTPS дали бы браузеру прямой адрес в обход прокси.
@@ -245,7 +262,7 @@ async fn answer(
         return empty_reply(query, 0).ok_or_else(|| "кривой запрос".into());
     }
     let key = (name, qtype);
-    if let Some(c) = cache.lock().unwrap().get(&key) {
+    if let Some(c) = resolver.cache.lock().unwrap().get(&key) {
         if c.until > Instant::now() {
             let mut r = c.bytes.clone();
             r[..2].copy_from_slice(&query[..2]);
@@ -255,11 +272,10 @@ async fn answer(
     let mut wire = query.to_vec();
     wire[0] = 0;
     wire[1] = 0; // RFC 8484: id = 0 для кэшируемости
-    let urls = order.lock().unwrap().clone();
     let mut last = String::from("нет провайдеров");
-    for url in urls {
+    for url in &resolver.urls {
         let resp = client
-            .post(&url)
+            .post(url.as_str())
             .header("content-type", "application/dns-message")
             .header("accept", "application/dns-message")
             .body(wire.clone())
@@ -268,24 +284,75 @@ async fn answer(
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                last = format!("{}: {e}", provider_name(&url));
+                last = format!("{}: {e}", provider_name(url));
                 continue;
             }
         };
         if !resp.status().is_success() {
-            last = format!("{}: HTTP {}", provider_name(&url), resp.status());
+            last = format!("{}: HTTP {}", provider_name(url), resp.status());
             continue;
         }
-        let Ok(bytes) = resp.bytes().await else { continue };
+        let Ok(bytes) = resp.bytes().await else {
+            last = format!("{}: ошибка чтения", provider_name(url));
+            continue;
+        };
+        let Some((ttl, _)) = parse_answer(&bytes, &key) else {
+            last = format!("{}: нет корректного DNS-ответа с IPv4", provider_name(url));
+            continue;
+        };
         let mut r = bytes.to_vec();
-        if r.len() < 12 {
-            continue;
-        }
         r[..2].copy_from_slice(&query[..2]);
-        cache.lock().unwrap().insert(key, Cached { bytes: r.clone(), until: Instant::now() + Duration::from_secs(300) });
+        if ttl > 0 {
+            resolver.cache.lock().unwrap().insert(key, Cached {
+                bytes: r.clone(), until: Instant::now() + Duration::from_secs(ttl.into()),
+            });
+        }
         return Ok(r);
     }
     Err(last)
+}
+
+// HTTP 200 может содержать SERVFAIL, пустой ответ или только CNAME.
+fn parse_answer(packet: &[u8], key: &(String, u16)) -> Option<(u32, std::net::Ipv4Addr)> {
+    if parse_question(packet)?.ne(key) || packet[2] & 0xfa != 0x80
+        || packet[3] & 15 != 0 || packet[4..6] != [0, 1] {
+        return None;
+    }
+    let mut pos = 12;
+    let skip_name = |pos: &mut usize| -> Option<()> {
+        loop {
+            let n = *packet.get(*pos)?;
+            *pos += 1;
+            match n {
+                0 => return Some(()),
+                1..=63 => *pos += usize::from(n),
+                192..=255 => {
+                    packet.get(*pos)?;
+                    *pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    };
+    skip_name(&mut pos)?;
+    if packet.get(pos..pos + 4)? != [0, 1, 0, 1] { return None; }
+    pos += 4;
+    let mut ttl = 300;
+    let mut address = None;
+    for _ in 0..u16::from_be_bytes([packet[6], packet[7]]) {
+        skip_name(&mut pos)?;
+        let rr = packet.get(pos..pos + 10)?;
+        let len = usize::from(u16::from_be_bytes([rr[8], rr[9]]));
+        pos += 10;
+        let data = packet.get(pos..pos + len)?;
+        pos += len;
+        ttl = ttl.min(u32::from_be_bytes(rr[4..8].try_into().ok()?));
+        if rr[..4] == [0, 1, 0, 1] && len == 4 && address.is_none() {
+            address = Some(std::net::Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+    }
+    Some((ttl, address?))
 }
 
 async fn self_test() -> bool {
@@ -343,29 +410,86 @@ fn empty_reply(q: &[u8], rcode: u8) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// Проверка, что ИИ доступен: OpenAI отвечает 401 (нужен ключ), а не 403 «страна не поддерживается».
-pub async fn probe() -> bool {
-    let Ok(c) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build() else { return false };
-    match c.get("https://api.openai.com/v1/models").send().await {
-        Ok(r) => r.status().as_u16() != 403,
-        Err(_) => false,
+fn query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for p in name.split('.') {
+        q.push(p.len() as u8);
+        q.extend_from_slice(p.as_bytes());
     }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
+    q
 }
+
+
+mod health;
+pub use health::{compare, Sample};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn query(name: &str, qtype: u16) -> Vec<u8> {
-        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        for p in name.split('.') {
-            q.push(p.len() as u8);
-            q.extend_from_slice(p.as_bytes());
+    #[tokio::test]
+    async fn falls_back_after_servfail_and_caches_success() {
+        use std::io::{Read, Write};
+        let q = query("example.org", 1);
+        let mut good = empty_reply(&q, 0).unwrap();
+        good[7] = 1;
+        good.extend_from_slice(&[192,12, 0,1, 0,1, 0,0,0,42, 0,4, 192,0,2,1]);
+        let mut urls = Vec::new();
+        for body in [empty_reply(&q, 2).unwrap(), good.clone()] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            urls.push(format!("http://{}", server.local_addr().unwrap()));
+            std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                let mut buf = [0; 2048];
+                let _ = conn.read(&mut buf).unwrap();
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                conn.write_all(&body).unwrap();
+            });
         }
-        q.push(0);
-        q.extend_from_slice(&qtype.to_be_bytes());
-        q.extend_from_slice(&[0, 1]);
-        q
+        let resolver = Resolver { urls, cache: Mutex::default() };
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        assert_eq!(answer(&q, &client, &resolver).await.unwrap(), good);
+        let mut next = q;
+        next[0] = 42;
+        good[0] = 42;
+        assert_eq!(answer(&next, &client, &resolver).await.unwrap(), good);
+    }
+
+    #[test]
+    fn validates_answers() {
+        let q = query("example.org", 1);
+        let key = parse_question(&q).unwrap();
+        let mut r = empty_reply(&q, 0).unwrap();
+        assert_eq!(parse_answer(&r, &key), None);
+        r[7] = 1;
+        r.extend_from_slice(&[192,12, 0,1, 0,1, 0,0,0,42, 0,4, 192,0,2,1]);
+        assert_eq!(parse_answer(&r, &key), Some((42, std::net::Ipv4Addr::new(192, 0, 2, 1))));
+        for n in 0..r.len() { assert_eq!(parse_answer(&r[..n], &key), None); }
+        r[3] |= 2;
+        assert_eq!(parse_answer(&r, &key), None);
+    }
+
+    #[test]
+    fn extra_providers_require_selection() {
+        let ai = AiDns::new();
+        ai.set_provider("auto");
+        assert_eq!(ai.order.lock().unwrap().urls.len(), PROVIDERS.len());
+        ai.set_provider("magicdns");
+        assert_eq!(provider_name(&ai.order.lock().unwrap().urls[0]), "MagicDNS");
+    }
+
+    #[test]
+    fn provider_change_replaces_cache() {
+        let ai = AiDns::new();
+        ai.set_provider("comss");
+        let old = ai.order.lock().unwrap().clone();
+        ai.set_provider("geohide");
+        let new = ai.order.lock().unwrap().clone();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(provider_name(&new.urls[0]), "GeoHide");
     }
 
     #[test]

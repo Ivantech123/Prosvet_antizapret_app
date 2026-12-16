@@ -49,6 +49,8 @@ pub struct Settings {
     pub autostart: bool,
     /// Следить за работой и подбирать новую стратегию, если старая перестала работать.
     pub watchdog: bool,
+    pub network_recovery: bool,
+    pub network_revision: u64,
     /// Интервал проверки сторожем, секунд.
     pub watchdog_interval: u64,
     /// Остановиться на первой стратегии, которая прошла все проверки.
@@ -64,7 +66,7 @@ pub struct Settings {
     pub onboarded: bool,
     /// Разблокировка ИИ-сервисов через умный DNS.
     pub ai_unlock: bool,
-    /// auto | comss | geohide
+    /// auto | comss | geohide | magicdns | webshift
     pub ai_provider: String,
     /// Подбирать стратегию заново каждый день в `schedule_time`.
     pub schedule: bool,
@@ -86,6 +88,8 @@ impl Default for Settings {
             enable_on_launch: true,
             autostart: false,
             watchdog: true,
+            network_recovery: true,
+            network_revision: 0,
             watchdog_interval: 180,
             fast_select: true,
             close_to_tray: true,

@@ -52,7 +52,7 @@ const SERVICES = {
 };
 
 const AI = { name: "ИИ", color: "#b98cff", path: "M12 1.5l2.6 7.1 7.4 2.9-7.4 2.9L12 21.5l-2.6-7.1L2 11.5l7.4-2.9z" };
-const AI_STATE = { checking: ["", "Проверяю…"], ok: ["ok", "<b>Доступны</b>"], blocked: ["bad", "<b>Геоблок</b>"], error: ["bad", "<b>Ошибка</b>"] };
+const AI_STATE = { checking: ["", "Проверяю…"], ok: ["ok", "Ответили"], partial: ["warn", "Частично"], unknown: ["bad", "Проверить"], error: ["bad", "Ошибка"] };
 
 const WORD = { off: "Выключено", starting: "Запуск", on: "Работает", testing: "Ищу просвет", updating: "Обновляю", error: "Ошибка" };
 const EYEBROW = { off: "Обход блокировок", starting: "Секунду", on: "Обход включён", testing: "Подбор стратегии", updating: "Движки", error: "Что-то пошло не так" };
@@ -125,10 +125,59 @@ function svcState(s, short = false) {
 }
 
 function svcTile(m, cls, text, title = "") {
-  return `<div class="svc ${cls}" title="${esc(title)}">
+  const tag = m === AI ? "button" : "div";
+  return `<${tag}${m === AI ? ' id="ai-open"' : ""} class="svc ${cls}" title="${esc(title)}">
     <div class="svc-logo" style="color:${m.color};background:${m.color}22"><svg viewBox="0 0 24 24"><path d="${m.path}"/></svg></div>
     <div class="svc-text"><div class="svc-name">${m.name}</div><div class="svc-state">${text}</div></div>
-  </div>`;
+  </${tag}>`;
+}
+
+let aiComparison = [];
+const aiUrls = { ChatGPT: "https://chatgpt.com/", Gemini: "https://gemini.google.com/app", Claude: "https://claude.ai/", Grok: "https://grok.com/" };
+
+function aiReport(samples) {
+  return ["Prosvet · диагностика ИИ", ...samples.map(s =>
+    [s.provider, ...s.checks.map(c => c.name + " — " + c.detail + " (" + c.ms + " мс)")].join("\n")
+  )].join("\n\n");
+}
+
+function renderComparison() {
+  const box = $("#ai-matrix");
+  if (!aiComparison.length) { box.innerHTML = ""; return; }
+  const header = aiComparison[0].checks.map(c => "<th>" + esc(c.name) + "</th>").join("");
+  const rows = aiComparison.map(s => {
+    const cells = s.checks.map(c => {
+      const label = c.code ?? (c.detail.includes("DNS") ? "DNS" : "Сбой");
+      return '<td class="' + (c.ok ? "pass" : "") + '" title="' + esc(c.detail) + '">' + esc(label) + '</td>';
+    }).join("");
+    const current = settings.ai_provider === s.id;
+    return '<tr><th><button data-provider="' + esc(s.id) + '"' + (current ? ' disabled' : '') + '>' +
+      esc(s.provider) + (current ? " ✓" : "") + '</button></th>' + cells + '</tr>';
+  }).join("");
+  box.innerHTML = '<table><caption>Выберите DNS для всех ИИ-сервисов</caption><thead><tr><th>DNS</th>' +
+    header + '</tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+function renderAiPanel() {
+  const panel = $("#ai-panel");
+  if (!status.ai) { aiComparison = []; renderComparison(); $("#ai-feedback").textContent = ""; panel.close(); return; }
+  const history = status.ai_history || [];
+  const last = history.at(-1);
+  const checking = status.ai.state === "checking";
+  const time = (at) => new Date(at * 1000).toLocaleTimeString("ru-RU");
+  $("#ai-retry").disabled = checking;
+  $("#ai-copy").disabled = !last && !aiComparison.length;
+  $("#ai-summary").textContent = checking ? "Проверяем DNS и сайты…" : status.ai.detail || "Нет результатов";
+  $("#ai-results").innerHTML = (last?.checks || []).map(c =>
+    `<div class="ai-row ${c.ok ? "pass" : ""}"><b><button data-site="${esc(c.name)}" title="Открыть в браузере">${esc(c.name)} ↗</button></b><span>${esc(c.detail)}</span><small>${c.ms} мс</small></div>`
+  ).join("");
+  $("#ai-history").innerHTML = last ? `
+    <div class="ai-heading"><b>История за сеанс · ${history.length}</b><span>${esc(last.provider)} · ${time(last.at)}</span></div>
+    <div class="ai-bars">${history.map(h => {
+      const n = h.checks.filter(c => c.ok).length;
+      const title = esc(`${time(h.at)} · ${h.provider} · ${n} из ${h.checks.length}`);
+      return `<i title="${title}" aria-label="${title}" style="--level:${n * 100 / h.checks.length}%" class="${n === h.checks.length ? "pass" : ""}"></i>`;
+    }).join("")}</div>` : "";
 }
 
 function renderServices() {
@@ -140,11 +189,16 @@ function renderServices() {
   });
   if (status.ai) {
     const [cls, text] = AI_STATE[status.ai.state] || ["", ""];
-    tiles.push(svcTile(AI, cls, text, status.ai.detail || "Gemini, ChatGPT, Claude через умный DNS"));
+    const checks = status.ai_history?.at(-1)?.checks;
+    const label = checks && ["ok", "partial", "unknown"].includes(status.ai.state)
+      ? checks.filter(c => c.ok).length + " из " + checks.length : text;
+    tiles.push(svcTile(AI, cls, label + " ›", "Открыть диагностику ИИ"));
   }
   const dock = $("#services");
   dock.style.setProperty("--n", tiles.length);
   dock.innerHTML = tiles.join("");
+  if (status.ai) $("#ai-open").onclick = () => { renderAiPanel(); $("#ai-panel").showModal(); };
+  renderAiPanel();
 }
 
 function renderBanners() {
@@ -192,7 +246,23 @@ function renderBanners() {
   box.innerHTML = html;
 }
 
+function renderNetwork() {
+  const net = status.network;
+  const saved = !!net?.saved;
+  $("#network-name").textContent = net?.name || "Сеть не определена";
+  $("#network-count").textContent = "Сохранено: " + (net?.count || 0);
+  $("#network-detail").textContent = !net?.name ? "Дождитесь подключения к сети. В Linux нужен NetworkManager." :
+    saved ? "Стратегия, игровой фильтр, IP и ИИ сохраняются отдельно для этой сети." :
+    "Действуют общие настройки. Создайте профиль перед изменением стратегии, игрового фильтра, IP или ИИ.";
+  $("#network-toggle").textContent = saved ? "Удалить профиль" : "Создать профиль";
+  $("#network-toggle").disabled = !net?.name || busy(status.mode) || networkSaving;
+  $("#network-note").textContent = net?.revision_time ?
+    "Последняя проверка связи после переподключения · " + new Date(net.revision_time * 1000).toLocaleTimeString("ru-RU") : "";
+}
+
+let networkSaving = false;
 function renderStatus() {
+  renderNetwork();
   const m = status.mode;
   document.body.dataset.mode = m;
   syncScene();
@@ -607,11 +677,81 @@ async function onbFinish() {
    ════════════════════════════════════════════════════════════════ */
 
 function bind() {
+  $("#network-toggle").onclick = async () => {
+    const net = status.network;
+    if (!net?.name || networkSaving) return;
+    if (net.saved && !window.confirm("Удалить профиль этой сети и применить общие настройки?")) return;
+    networkSaving = true;
+    renderNetwork();
+    try {
+      await call("network_profile", {save: !net.saved, revision: net.revision});
+      toast(net.saved ? "Применены общие настройки" : "Профиль сети создан");
+    } catch { /* call показывает сообщение */ }
+    finally { networkSaving = false; renderNetwork(); }
+  };
   $("#win-min").onclick = () => api.minimize();
+  const feedback = $("#ai-feedback");
+  let comparisonId = 0;
+  $("#ai-results").onclick = e => {
+    const name = e.target.closest("[data-site]")?.dataset.site;
+    if (Object.hasOwn(aiUrls, name)) Promise.resolve(api.open(aiUrls[name])).catch(() => { feedback.textContent = "Не удалось открыть браузер"; });
+  };
+  $("#ai-compare").onclick = async () => {
+    const request = ++comparisonId;
+    const button = $("#ai-compare");
+    button.disabled = true;
+    feedback.textContent = "Сравниваем четыре DNS…";
+    try {
+      const samples = await call("compare_ai_dns");
+      if (!status.ai || request !== comparisonId) return;
+      aiComparison = samples;
+      renderComparison();
+      $("#ai-copy").disabled = false;
+      feedback.textContent = "В таблице показаны HTTP-коды. Наведите на результат для подробностей.";
+      $("#ai-matrix").scrollIntoView({block:"nearest"});
+    } catch { if (comparisonId === request) feedback.textContent = "Сравнение не удалось. Повторите позже."; }
+    finally { button.disabled = false; }
+  };
+  $("#ai-matrix").onclick = async e => {
+    const id = e.target.closest("[data-provider]")?.dataset.provider;
+    if (!id || !aiComparison.some(s => s.id === id)) return;
+    const previous = settings.ai_provider;
+    $("#ai-matrix").inert = true;
+    feedback.textContent = "Применяем DNS и проверяем сайты…";
+    try {
+      await saveSetting("ai_provider", id);
+      feedback.textContent = status.ai?.state === "error" ? "Не удалось включить DNS" : "Выбор сохранён. Вернуться в «Авто» можно в настройках.";
+    } catch {
+      settings.ai_provider = previous;
+      renderSettings();
+      feedback.textContent = "Не удалось сохранить выбор";
+    } finally { $("#ai-matrix").inert = false; renderComparison(); }
+  };
+  $("#ai-copy").onclick = async () => {
+    const samples = aiComparison.length ? aiComparison : (status.ai_history || []).slice(-1);
+    if (!samples.length) return;
+    try {
+      await navigator.clipboard.writeText(aiReport(samples));
+      feedback.textContent = "Отчёт скопирован без IP-адресов и данных аккаунта";
+    } catch { feedback.textContent = "Нет доступа к буферу обмена"; }
+  };
+  $("#ai-panel").onclose = () => { comparisonId++; aiComparison = []; renderComparison(); feedback.textContent = ""; };
+  $("#ai-close").onclick = () => $("#ai-panel").close();
+  $("#ai-settings").onclick = () => {
+    $("#ai-panel").close();
+    go("settings");
+    $('[data-key="ai_provider"]').scrollIntoView({ block: "center" });
+  };
+  $("#ai-retry").onclick = async () => {
+    $("#ai-retry").disabled = true;
+    try { await call("check_ai"); } catch { /* call показывает ошибку */ }
+    finally { renderAiPanel(); }
+  };
   $("#win-close").onclick = () => api.invoke("close_main");
   $$(".tab").forEach((t) => (t.onclick = () => go(t.dataset.page)));
   // Esc — в трей, Ctrl+Enter — вкл/выкл, F5 — проверить доступ, Ctrl+1…5 — вкладки
   addEventListener("keydown", (e) => {
+    if ($("#ai-panel").open) return;
     const typing = /^(TEXTAREA|INPUT)$/.test(document.activeElement?.tagName || "");
     if (e.key === "Escape" && !typing) api.invoke("close_main");
     else if (e.key === "Enter" && e.ctrlKey && !typing) (e.preventDefault(), $("#power").click());
@@ -789,6 +929,12 @@ async function init() {
   moveInk();
   (await api.invoke("get_logs")).forEach(logLine);
 
+  api.listen("network-settings", (next) => {
+    settings = { ...next, autostart: settings.autostart };
+    renderSettings();
+    aiComparison = [];
+    renderComparison();
+  });
   api.listen("status", (s) => {
     status = s;
     renderStatus();
@@ -834,8 +980,8 @@ function previewFromHash() {
 function mockApi() {
   const handlers = {};
   const emit = (ev, p) => (handlers[ev] || []).forEach((f) => f(p));
-  let st = { mode: "off", services: [], conflicts: [], strategy: null, progress: null, message: null, checked_at: null };
-  let set = { enable_on_launch: true, autostart: false, watchdog: true, watchdog_interval: 180, fast_select: true, close_to_tray: true, game_filter: "off", ipset: "none", theme: "system", onboarded: true, ai_unlock: true, ai_provider: "auto", schedule: true, schedule_time: "03:00", schedule_update: false, app_update_check: true, notifications: true };
+  let st = { network:{name:"Домашняя сеть", saved:false, count:0, revision:0}, mode: "off", services: [], conflicts: [], strategy: null, progress: null, message: null, checked_at: null };
+  let set = { network_recovery:true, network_revision:0, enable_on_launch: true, autostart: false, watchdog: true, watchdog_interval: 180, fast_select: true, close_to_tray: true, game_filter: "off", ipset: "none", theme: "system", onboarded: true, ai_unlock: true, ai_provider: "auto", schedule: true, schedule_time: "03:00", schedule_update: false, app_update_check: true, notifications: true };
   const strategies = [
     ["z2-seqovl-google", "Seqovl · Google", "z2", "multisplit с перекрытием seq фейковым ClientHello google.com"],
     ["z2-fake-disorder-md5", "Fake + disorder · MD5", "z2", "фейк с подменой SNI и MD5-подписью, затем сегменты в обратном порядке"],
@@ -867,9 +1013,10 @@ function mockApi() {
   const cmds = {
     get_status: () => st,
     get_settings: () => set,
+    network_profile: ({save, revision}) => push({network:{...st.network, saved:save, count:save?1:0, revision:revision+1}}),
     set_settings: ({ settings }) => void (set = settings),
     get_logs: () => [
-      "12:00:00 ▶ Prosvet 0.2.0, движки zapret2 v1.0.5.2 · Flowseal 1.10.3",
+      "12:00:00 ▶ Prosvet 0.4.0, движки zapret2 v1.0.9 · Flowseal 1.10.4",
       "12:00:01 Без обхода доступно 2/11",
       "12:00:02 » capture is started.",
       "12:00:04 ✗ Fake + disorder · MD5 — 8/11, YouTube: таймаут после 16 КБ",
@@ -880,7 +1027,7 @@ function mockApi() {
     ],
     get_strategies: () => strategies.map(([id, name, engine, hint], i) => ({ id, name, engine, hint, active: st.strategy?.id === id, score: MOCK_SCORES[i] && { passed: MOCK_SCORES[i][0], total: 11, latency_ms: MOCK_SCORES[i][1] } })),
     check_app_update: () => {
-      push({ app_update: { version: "0.4.0", notes: "", size: 9_400_000, progress: null } });
+      push({ app_update: { version: "0.4.1", notes: "", size: 9_400_000, progress: null } });
       return st.app_update;
     },
     install_app_update: () =>
@@ -902,11 +1049,15 @@ function mockApi() {
     },
     add_site: () => null,
     export_diagnostics: () => "C:\\Users\\you\\AppData\\Local\\Prosvet\\diagnostics\\prosvet-diag.zip",
-    get_info: () => ({ version: "0.3.1", repo: "Ivantech123/Prosvet_antizapret_app", engines: { flowseal: "1.10.3", zapret2: "v1.0.5.2" }, data_dir: "C:\\Users\\you\\AppData\\Local\\Prosvet", defender_ok: true }),
+    get_info: () => ({ version: "0.4.0", repo: "Ivantech123/Prosvet_antizapret_app", engines: { flowseal: "1.10.4", zapret2: "v1.0.9" }, data_dir: "C:\\Users\\you\\AppData\\Local\\Prosvet", defender_ok: true }),
     enable: () => select(),
     auto_select: () => select(),
     disable: () => push({ mode: "off", progress: null }),
     cancel: () => push({ mode: "off", progress: null }),
+    compare_ai_dns: () => ["Comss", "GeoHide", "MagicDNS", "WebShift"].map(provider => ({
+      provider, id: provider.toLowerCase(), checks: Object.keys(aiUrls).map(name => ({ name, code: 200, ok: true, detail: "Демо · HTTP 200", ms: 120 }))
+    })),
+    check_ai: () => push({ ai: { state: "ok", detail: "Демонстрация · 4 из 4" }, ai_history: [{ at: Date.now()/1000, provider: "Демо", checks: ["ChatGPT","Gemini","Claude","Grok"].map(name => ({name, ok:true, ms:120, detail:"HTTP 200"})) }] }),
     check_now: () => ({ passed: 11, total: 11 }),
     get_list: () => "# Свои домены\nrutracker.org\n",
   };
