@@ -9,7 +9,7 @@ rust-version = "1.80"
 
 [lib]
 name = "prosvet_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
